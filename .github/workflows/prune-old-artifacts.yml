@@ -1,0 +1,76 @@
+name: Prune old build artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_delete:
+        description: "Type yes to permanently delete artifacts older than the newest 2 per artifact name"
+        required: true
+        type: choice
+        options:
+          - "no"
+          - "yes"
+        default: "no"
+
+permissions:
+  actions: write
+
+concurrency:
+  group: prune-old-artifacts
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    if: ${{ inputs.confirm_delete == 'yes' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Keep newest 2 artifacts per artifact name
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const keep = 2;
+            const artifacts = await github.paginate(
+              github.rest.actions.listArtifactsForRepo,
+              { owner: context.repo.owner, repo: context.repo.repo, per_page: 100 }
+            );
+
+            const groups = new Map();
+            for (const artifact of artifacts) {
+              if (artifact.expired) continue;
+              const group = groups.get(artifact.name) || [];
+              group.push(artifact);
+              groups.set(artifact.name, group);
+            }
+
+            let deletedCount = 0;
+            let deletedBytes = 0;
+            for (const [name, group] of groups) {
+              group.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+              const old = group.slice(keep);
+              core.info(`Artifact "${name}": retaining ${Math.min(keep, group.length)}, deleting ${old.length}`);
+              for (const artifact of old) {
+                await github.rest.actions.deleteArtifact({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  artifact_id: artifact.id
+                });
+                deletedCount++;
+                deletedBytes += artifact.size_in_bytes || 0;
+                core.info(`Deleted ${artifact.name} (id ${artifact.id}, ${artifact.size_in_bytes || 0} bytes)`);
+              }
+            }
+
+            core.summary
+              .addHeading('Artifact cleanup complete')
+              .addList([
+                `Retention: newest ${keep} per artifact name`,
+                `Artifacts deleted: ${deletedCount}`,
+                `Approximate storage reclaimed: ${(deletedBytes / 1024 / 1024).toFixed(1)} MiB`
+              ])
+              .write();
+            core.info(`Cleanup complete. Deleted ${deletedCount} artifacts; reclaimed approximately ${deletedBytes} bytes.`);
+  safety:
+    if: ${{ inputs.confirm_delete != 'yes' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "No artifacts were deleted. Re-run and select confirm_delete=yes to proceed."
